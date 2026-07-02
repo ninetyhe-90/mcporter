@@ -9,6 +9,7 @@ import { resolveOAuthTimeoutFromEnv } from './runtime/oauth.js';
 import { resolveRecordingPath } from './runtime/record-transport.js';
 import { ReplayTransport } from './runtime/replay-transport.js';
 import { type ClientContext, createClientContext } from './runtime/transport.js';
+import { runWithExtraHeaders } from './runtime/extra-headers.js';
 import { normalizeTimeout, raceWithTimeout } from './runtime/utils.js';
 import { filterTools, isToolAllowed, validateToolFilters } from './tool-filters.js';
 import { MCPORTER_VERSION } from './version.js';
@@ -48,6 +49,14 @@ export interface CallOptions {
    * bearer tokens to be applied. Intended for headless callers.
    */
   readonly disableOAuth?: boolean;
+  /**
+   * Extra HTTP headers injected into every outgoing request for this call
+   * (HTTP/SSE transports only). Carried via AsyncLocalStorage, so the
+   * connection cache is unaffected — headers are merged at the fetch layer
+   * on each request. Values here override same-named headers from the
+   * server definition. Stdio servers ignore this option.
+   */
+  readonly extraHeaders?: Readonly<Record<string, string>>;
 }
 
 export interface ListToolsOptions {
@@ -61,18 +70,27 @@ export interface ListToolsOptions {
    * headless callers that need cached-token-only behavior.
    */
   readonly disableOAuth?: boolean;
+  /**
+   * Extra HTTP headers injected into every outgoing request for this listing
+   * (HTTP/SSE transports only). See {@link CallOptions.extraHeaders}.
+   */
+  readonly extraHeaders?: Readonly<Record<string, string>>;
 }
 
 export type ListResourcesOptions = Partial<ListResourcesRequest['params']> & {
   readonly allowCachedAuth?: boolean;
   readonly oauthSessionOptions?: OAuthSessionOptions;
   readonly disableOAuth?: boolean;
+  /** Extra HTTP headers (HTTP/SSE only). See {@link CallOptions.extraHeaders}. */
+  readonly extraHeaders?: Readonly<Record<string, string>>;
 };
 
 export interface ReadResourceOptions {
   readonly allowCachedAuth?: boolean;
   readonly oauthSessionOptions?: OAuthSessionOptions;
   readonly disableOAuth?: boolean;
+  /** Extra HTTP headers (HTTP/SSE only). See {@link CallOptions.extraHeaders}. */
+  readonly extraHeaders?: Readonly<Record<string, string>>;
 }
 
 export interface ConnectOptions {
@@ -142,12 +160,14 @@ export async function callOnce(params: {
   args?: Record<string, unknown>;
   configPath?: string;
   disableOAuth?: boolean;
+  extraHeaders?: Readonly<Record<string, string>>;
 }): Promise<unknown> {
   const runtime = await createRuntime({ configPath: params.configPath });
   try {
     return await runtime.callTool(params.server, params.toolName, {
       args: params.args,
       disableOAuth: params.disableOAuth,
+      extraHeaders: params.extraHeaders,
     });
   } finally {
     await runtime.close(params.server);
@@ -241,148 +261,156 @@ class McpRuntime implements Runtime {
 
   // listTools queries tool metadata and optionally includes schemas when requested.
   async listTools(server: string, options: ListToolsOptions = {}): Promise<ServerToolInfo[]> {
-    // Toggle auto authorization so list can run without forcing OAuth flows.
-    // `disableOAuth` is the cache-friendly suppression path; when present it
-    // supersedes the legacy `autoAuthorize: false` uncached behavior.
-    const autoAuthorize = options.autoAuthorize !== false;
-    const disableOAuth = this.effectiveDisableOAuthForOperation(server, options.disableOAuth);
-    const allowCachedAuth = this.effectiveAllowCachedAuthForOperation(
-      server,
-      options.allowCachedAuth,
-      disableOAuth,
-      true
-    );
-    const useLegacyNoAuthorize = !autoAuthorize && disableOAuth !== true;
-    const context = await this.connect(server, {
-      maxOAuthAttempts: useLegacyNoAuthorize ? 0 : undefined,
-      skipCache: useLegacyNoAuthorize,
-      allowCachedAuth,
-      oauthSessionOptions: options.oauthSessionOptions,
-      disableOAuth,
-    });
-    let closeError: unknown;
-    const tools: ServerToolInfo[] = [];
-    try {
-      let cursor: string | undefined;
-      do {
-        const response = await context.client.listTools(cursor ? { cursor } : undefined);
-        tools.push(
-          ...(response.tools ?? []).map((tool) => ({
-            name: tool.name,
-            description: tool.description ?? undefined,
-            inputSchema: options.includeSchema ? tool.inputSchema : undefined,
-            outputSchema: options.includeSchema ? tool.outputSchema : undefined,
-          }))
-        );
-        cursor = response.nextCursor ?? undefined;
-      } while (cursor);
-    } catch (error) {
-      // Keep-alive STDIO transports often die when Chrome closes; drop the cached client
-      // so the next call spins up a fresh process instead of reusing the broken handle.
-      await this.resetConnectionOnError(server, error, context);
-      throw error;
-    } finally {
-      if (useLegacyNoAuthorize) {
-        try {
-          await this.closeContext(context);
-        } catch (error) {
-          closeError = error;
+    return runWithExtraHeaders(options.extraHeaders, async () => {
+      // Toggle auto authorization so list can run without forcing OAuth flows.
+      // `disableOAuth` is the cache-friendly suppression path; when present it
+      // supersedes the legacy `autoAuthorize: false` uncached behavior.
+      const autoAuthorize = options.autoAuthorize !== false;
+      const disableOAuth = this.effectiveDisableOAuthForOperation(server, options.disableOAuth);
+      const allowCachedAuth = this.effectiveAllowCachedAuthForOperation(
+        server,
+        options.allowCachedAuth,
+        disableOAuth,
+        true
+      );
+      const useLegacyNoAuthorize = !autoAuthorize && disableOAuth !== true;
+      const context = await this.connect(server, {
+        maxOAuthAttempts: useLegacyNoAuthorize ? 0 : undefined,
+        skipCache: useLegacyNoAuthorize,
+        allowCachedAuth,
+        oauthSessionOptions: options.oauthSessionOptions,
+        disableOAuth,
+      });
+      let closeError: unknown;
+      const tools: ServerToolInfo[] = [];
+      try {
+        let cursor: string | undefined;
+        do {
+          const response = await context.client.listTools(cursor ? { cursor } : undefined);
+          tools.push(
+            ...(response.tools ?? []).map((tool) => ({
+              name: tool.name,
+              description: tool.description ?? undefined,
+              inputSchema: options.includeSchema ? tool.inputSchema : undefined,
+              outputSchema: options.includeSchema ? tool.outputSchema : undefined,
+            }))
+          );
+          cursor = response.nextCursor ?? undefined;
+        } while (cursor);
+      } catch (error) {
+        // Keep-alive STDIO transports often die when Chrome closes; drop the cached client
+        // so the next call spins up a fresh process instead of reusing the broken handle.
+        await this.resetConnectionOnError(server, error, context);
+        throw error;
+      } finally {
+        if (useLegacyNoAuthorize) {
+          try {
+            await this.closeContext(context);
+          } catch (error) {
+            closeError = error;
+          }
         }
       }
-    }
-    if (closeError !== undefined) {
-      throw closeError;
-    }
+      if (closeError !== undefined) {
+        throw closeError;
+      }
 
-    return filterTools(tools, this.definitions.get(server.trim()));
+      return filterTools(tools, this.definitions.get(server.trim()));
+    });
   }
 
   // callTool executes a tool using the args provided by the caller.
   async callTool(server: string, toolName: string, options: CallOptions = {}): Promise<unknown> {
-    const definition = this.definitions.get(server.trim());
-    if (definition && !isToolAllowed(toolName, definition)) {
-      throw new Error(
-        `Tool '${toolName}' is not accessible on server '${definition.name}' (blocked by configuration).`
-      );
-    }
-    let context: ClientContext | undefined;
-    try {
-      const disableOAuth = this.effectiveDisableOAuthForOperation(server, options.disableOAuth);
-      context = await this.connect(server, {
-        allowCachedAuth: this.effectiveAllowCachedAuthForOperation(server, undefined, disableOAuth, true),
-        disableOAuth,
-      });
-      const { client } = context;
-      const params: CallToolRequest['params'] = {
-        name: toolName,
-        arguments: options.args ?? {},
-      };
-      // Forward the requested timeout to the MCP client so server-side requests don't hit the SDK's
-      // default 60s cap. Keep our own outer race as a second guard.
-      const timeoutMs = normalizeTimeout(options.timeoutMs);
-      const resultPromise = client.callTool(params, undefined, {
-        timeout: timeoutMs,
-        // Long runs (e.g., GPT-5 Pro) emit progress/logging; allow that to refresh the timer.
-        resetTimeoutOnProgress: true,
-        maxTotalTimeout: timeoutMs,
-      });
-      if (!timeoutMs) {
-        return await resultPromise;
+    return runWithExtraHeaders(options.extraHeaders, async () => {
+      const definition = this.definitions.get(server.trim());
+      if (definition && !isToolAllowed(toolName, definition)) {
+        throw new Error(
+          `Tool '${toolName}' is not accessible on server '${definition.name}' (blocked by configuration).`
+        );
       }
-      return await raceWithTimeout(resultPromise, timeoutMs);
-    } catch (error) {
-      // Runtime timeouts and transport crashes should tear down the cached connection so
-      // the daemon (or direct runtime) can relaunch the MCP server on the next attempt.
-      await this.resetConnectionOnError(server, error, context);
-      throw error;
-    }
+      let context: ClientContext | undefined;
+      try {
+        const disableOAuth = this.effectiveDisableOAuthForOperation(server, options.disableOAuth);
+        context = await this.connect(server, {
+          allowCachedAuth: this.effectiveAllowCachedAuthForOperation(server, undefined, disableOAuth, true),
+          disableOAuth,
+        });
+        const { client } = context;
+        const params: CallToolRequest['params'] = {
+          name: toolName,
+          arguments: options.args ?? {},
+        };
+        // Forward the requested timeout to the MCP client so server-side requests don't hit the SDK's
+        // default 60s cap. Keep our own outer race as a second guard.
+        const timeoutMs = normalizeTimeout(options.timeoutMs);
+        const resultPromise = client.callTool(params, undefined, {
+          timeout: timeoutMs,
+          // Long runs (e.g., GPT-5 Pro) emit progress/logging; allow that to refresh the timer.
+          resetTimeoutOnProgress: true,
+          maxTotalTimeout: timeoutMs,
+        });
+        if (!timeoutMs) {
+          return await resultPromise;
+        }
+        return await raceWithTimeout(resultPromise, timeoutMs);
+      } catch (error) {
+        // Runtime timeouts and transport crashes should tear down the cached connection so
+        // the daemon (or direct runtime) can relaunch the MCP server on the next attempt.
+        await this.resetConnectionOnError(server, error, context);
+        throw error;
+      }
+    });
   }
 
   // listResources delegates to the MCP resources/list method with passthrough params.
   async listResources(server: string, options: ListResourcesOptions = {}): Promise<unknown> {
-    const { allowCachedAuth, disableOAuth, oauthSessionOptions, ...params } = options;
-    let context: ClientContext | undefined;
-    try {
-      const effectiveDisableOAuth = this.effectiveDisableOAuthForOperation(server, disableOAuth);
-      context = await this.connect(server, {
-        allowCachedAuth: this.effectiveAllowCachedAuthForOperation(
-          server,
-          allowCachedAuth,
-          effectiveDisableOAuth,
-          undefined
-        ),
-        oauthSessionOptions,
-        disableOAuth: effectiveDisableOAuth,
-      });
-      const { client } = context;
-      return await client.listResources(params as ListResourcesRequest['params']);
-    } catch (error) {
-      // Fatal listResources errors usually mean the underlying transport has gone away.
-      await this.resetConnectionOnError(server, error, context);
-      throw error;
-    }
+    return runWithExtraHeaders(options.extraHeaders, async () => {
+      const { allowCachedAuth, disableOAuth, oauthSessionOptions, extraHeaders: _extraHeaders, ...params } = options;
+      let context: ClientContext | undefined;
+      try {
+        const effectiveDisableOAuth = this.effectiveDisableOAuthForOperation(server, disableOAuth);
+        context = await this.connect(server, {
+          allowCachedAuth: this.effectiveAllowCachedAuthForOperation(
+            server,
+            allowCachedAuth,
+            effectiveDisableOAuth,
+            undefined
+          ),
+          oauthSessionOptions,
+          disableOAuth: effectiveDisableOAuth,
+        });
+        const { client } = context;
+        return await client.listResources(params as ListResourcesRequest['params']);
+      } catch (error) {
+        // Fatal listResources errors usually mean the underlying transport has gone away.
+        await this.resetConnectionOnError(server, error, context);
+        throw error;
+      }
+    });
   }
 
   async readResource(server: string, uri: string, options: ReadResourceOptions = {}): Promise<unknown> {
-    let context: ClientContext | undefined;
-    try {
-      const effectiveDisableOAuth = this.effectiveDisableOAuthForOperation(server, options.disableOAuth);
-      context = await this.connect(server, {
-        allowCachedAuth: this.effectiveAllowCachedAuthForOperation(
-          server,
-          options.allowCachedAuth,
-          effectiveDisableOAuth,
-          undefined
-        ),
-        oauthSessionOptions: options.oauthSessionOptions,
-        disableOAuth: effectiveDisableOAuth,
-      });
-      const { client } = context;
-      return await client.readResource({ uri } satisfies ReadResourceRequest['params']);
-    } catch (error) {
-      await this.resetConnectionOnError(server, error, context);
-      throw error;
-    }
+    return runWithExtraHeaders(options.extraHeaders, async () => {
+      let context: ClientContext | undefined;
+      try {
+        const effectiveDisableOAuth = this.effectiveDisableOAuthForOperation(server, options.disableOAuth);
+        context = await this.connect(server, {
+          allowCachedAuth: this.effectiveAllowCachedAuthForOperation(
+            server,
+            options.allowCachedAuth,
+            effectiveDisableOAuth,
+            undefined
+          ),
+          oauthSessionOptions: options.oauthSessionOptions,
+          disableOAuth: effectiveDisableOAuth,
+        });
+        const { client } = context;
+        return await client.readResource({ uri } satisfies ReadResourceRequest['params']);
+      } catch (error) {
+        await this.resetConnectionOnError(server, error, context);
+        throw error;
+      }
+    });
   }
 
   private effectiveDisableOAuthForOperation(server: string, requested: boolean | undefined): boolean | undefined {

@@ -26,6 +26,7 @@ const KNOWN_OPTION_KEYS = new Set([
   'mimeType',
   'metadata',
   'log',
+  'extraHeaders',
 ]);
 
 export interface ServerProxyOptions {

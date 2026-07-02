@@ -41,6 +41,7 @@ interface PreparedCallRequest extends ResolvedCallTarget {
   timeoutMs: number;
   disableOAuth?: boolean;
   ephemeralTarget?: PrepareEphemeralServerTargetResult;
+  extraHeaders?: Record<string, string>;
 }
 
 export async function handleCall(runtime: Runtime, args: string[]): Promise<void> {
@@ -51,7 +52,7 @@ export async function handleCall(runtime: Runtime, args: string[]): Promise<void
       return;
     }
 
-    const invocation = await invokePreparedCall(runtime, prepared);
+    const invocation = await invokePreparedCall(runtime, prepared, prepared.extraHeaders);
     if (!invocation) {
       return;
     }
@@ -98,6 +99,7 @@ async function prepareCallRequest(runtime: Runtime, args: string[]): Promise<Pre
     timeoutMs,
     disableOAuth: parsed.disableOAuth,
     ephemeralTarget,
+    extraHeaders: parsed.extraHeaders,
   };
 }
 
@@ -180,7 +182,8 @@ async function resolveServerAndTool(runtime: Runtime, parsed: CallArgsParseResul
 
 async function invokePreparedCall(
   runtime: Runtime,
-  prepared: PreparedCallRequest
+  prepared: PreparedCallRequest,
+  extraHeaders?: Record<string, string>
 ): Promise<{ result: unknown; resolvedTool: string } | undefined> {
   let invocation: { result: unknown; resolvedTool: string };
   try {
@@ -191,7 +194,8 @@ async function invokePreparedCall(
       prepared.hydratedArgs,
       prepared.timeoutMs,
       prepared.parsed.output,
-      prepared.disableOAuth
+      prepared.disableOAuth,
+      extraHeaders
     );
   } catch (error) {
     const issue = maybeReportConnectionIssue(prepared.server, prepared.tool, error);
@@ -507,10 +511,11 @@ async function invokeWithAutoCorrection(
   args: Record<string, unknown>,
   timeoutMs: number,
   outputFormat: OutputFormat,
-  disableOAuth: boolean | undefined
+  disableOAuth: boolean | undefined,
+  extraHeaders?: Record<string, string>
 ): Promise<{ result: unknown; resolvedTool: string }> {
   // Attempt the original request first; if it fails with a "tool not found" we opportunistically retry once with a better match.
-  return attemptCall(runtime, server, tool, args, timeoutMs, outputFormat, true, disableOAuth);
+  return attemptCall(runtime, server, tool, args, timeoutMs, outputFormat, true, disableOAuth, extraHeaders);
 }
 
 async function attemptCall(
@@ -521,10 +526,14 @@ async function attemptCall(
   timeoutMs: number,
   outputFormat: OutputFormat,
   allowCorrection: boolean,
-  disableOAuth: boolean | undefined
+  disableOAuth: boolean | undefined,
+  extraHeaders?: Record<string, string>
 ): Promise<{ result: unknown; resolvedTool: string }> {
   try {
-    const result = await withTimeout(runtime.callTool(server, tool, { args, timeoutMs, disableOAuth }), timeoutMs);
+    const result = await withTimeout(
+      runtime.callTool(server, tool, { args, timeoutMs, disableOAuth, extraHeaders }),
+      timeoutMs
+    );
     if (allowCorrection && isErrorCallResult(result)) {
       const resolution = await maybeResolveToolName(runtime, server, tool, result, disableOAuth);
       if (resolution) {
@@ -536,7 +545,8 @@ async function attemptCall(
           timeoutMs,
           outputFormat,
           resolution,
-          disableOAuth
+          disableOAuth,
+          extraHeaders
         );
         if (retry) {
           return retry;
@@ -572,7 +582,8 @@ async function attemptCall(
       timeoutMs,
       outputFormat,
       resolution,
-      disableOAuth
+      disableOAuth,
+      extraHeaders
     );
     if (!retry) {
       throw error;
@@ -589,7 +600,8 @@ async function maybeRetryResolvedTool(
   timeoutMs: number,
   outputFormat: OutputFormat,
   resolution: ToolResolution,
-  disableOAuth: boolean | undefined
+  disableOAuth: boolean | undefined,
+  extraHeaders?: Record<string, string>
 ): Promise<{ result: unknown; resolvedTool: string } | undefined> {
   const messages = renderIdentifierResolutionMessages({
     entity: 'tool',
@@ -607,7 +619,17 @@ async function maybeRetryResolvedTool(
     const emitAutoMessage = outputFormat === 'json' || outputFormat === 'raw' ? console.error : console.log;
     emitAutoMessage(dimText(messages.auto));
   }
-  return attemptCall(runtime, server, resolution.value, args, timeoutMs, outputFormat, false, disableOAuth);
+  return attemptCall(
+    runtime,
+    server,
+    resolution.value,
+    args,
+    timeoutMs,
+    outputFormat,
+    false,
+    disableOAuth,
+    extraHeaders
+  );
 }
 
 async function maybeResolveToolName(

@@ -10,6 +10,7 @@ import { analyzeConnectionError } from '../error-classifier.js';
 import type { Logger } from '../logging.js';
 import { createOAuthSession, type OAuthSession, type OAuthSessionOptions } from '../oauth.js';
 import { readCachedAccessToken } from '../oauth-persistence.js';
+import { createExtraHeadersFetch } from './extra-headers.js';
 import { materializeHeaders } from '../runtime-header-utils.js';
 import { isUnauthorizedError, maybeEnableOAuth } from '../runtime-oauth-support.js';
 import { closeTransportAndWait } from '../runtime-process-utils.js';
@@ -121,10 +122,16 @@ function createHttpTransportOptions(
   }
   const resolvedHeaders = materializeHeaders(command.headers, definition.name);
   const effectiveHeaders = shouldEstablishOAuth ? removeAuthorizationHeader(resolvedHeaders) : resolvedHeaders;
+  // Wrap the fetch implementation so per-call extra headers (carried via
+  // AsyncLocalStorage) are merged into every outgoing HTTP request. This
+  // keeps the transport/connection cache untouched while still allowing
+  // callers to inject dynamic headers (trace ids, tenant ids, etc.) per
+  // callTool/listTools invocation.
+  const baseFetch = resolveHttpFetchOverride(definition);
   return {
     requestInit: effectiveHeaders ? { headers: effectiveHeaders as HeadersInit } : undefined,
     authProvider: oauthSession?.provider,
-    fetch: resolveHttpFetchOverride(definition),
+    fetch: createExtraHeadersFetch(baseFetch),
   };
 }
 

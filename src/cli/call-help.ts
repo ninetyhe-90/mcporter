@@ -15,6 +15,7 @@ export const CALL_HELP_RUNTIME_FLAG_LINES = [
   '  --raw-strings          Keep numeric-looking argument values as strings.',
   '  --no-coerce            Keep all key/value and positional arguments as raw strings.',
   '  --tail-log             Stream returned log handles.',
+  '  --extra-header KEY=VAL Inject a per-call HTTP header (repeatable; HTTP/SSE only).',
 ] as const;
 
 export const CALL_HELP_ADHOC_SERVER_LINES = [

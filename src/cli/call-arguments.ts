@@ -29,6 +29,8 @@ export interface CallArgsParseResult {
   ephemeral?: EphemeralServerSpec;
   rawStrings?: boolean;
   saveImagesDir?: string;
+  /** Per-call HTTP headers collected via `--extra-header KEY=VAL`. */
+  extraHeaders?: Record<string, string>;
 }
 
 interface FlagParseState {
@@ -67,6 +69,7 @@ const FLAG_HANDLERS: Record<string, FlagHandler> = {
   '--no-coerce': handleNoCoerceFlag,
   '--args': handleArgsFlag,
   '--json': handleJsonArgsFlag,
+  '--extra-header': handleExtraHeaderFlag,
 };
 
 export function parseCallArguments(args: string[]): CallArgsParseResult {
@@ -287,6 +290,25 @@ function handleNoCoerceFlag(context: FlagHandlerContext): number {
   context.state.coercionMode = 'none';
   context.result.rawStrings = true;
   return context.index + 1;
+}
+
+function handleExtraHeaderFlag(context: FlagHandlerContext): number {
+  const value = consumeFlagValue(
+    context.args,
+    context.index,
+    '--extra-header',
+    '--extra-header requires KEY=VALUE (e.g. --extra-header X-Trace-Id=abc123).'
+  );
+  const eqIndex = value.indexOf('=');
+  if (eqIndex <= 0) {
+    throw new Error('--extra-header requires KEY=VALUE (e.g. --extra-header X-Trace-Id=abc123).');
+  }
+  const key = value.slice(0, eqIndex);
+  const headerValue = value.slice(eqIndex + 1);
+  const existing = context.result.extraHeaders ?? {};
+  existing[key] = headerValue;
+  context.result.extraHeaders = existing;
+  return context.index + 2;
 }
 
 function handleArgsFlag(context: FlagHandlerContext): number {

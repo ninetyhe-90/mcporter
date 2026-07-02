@@ -243,4 +243,35 @@ describe('parseCallArguments', () => {
   ] as const)('throws when %s is missing a value', (flag, expectedError) => {
     expect(() => parseCallArguments([flag])).toThrow(expectedError);
   });
+
+  it('parses a single --extra-header KEY=VALUE', () => {
+    const parsed = parseCallArguments(['server.tool', '--extra-header', 'X-Trace-Id=abc123']);
+    expect(parsed.extraHeaders).toEqual({ 'X-Trace-Id': 'abc123' });
+  });
+
+  it('parses multiple --extra-header flags into a single object', () => {
+    const parsed = parseCallArguments([
+      'server.tool',
+      '--extra-header',
+      'X-Trace-Id=abc',
+      '--extra-header',
+      'X-Tenant=acme',
+    ]);
+    expect(parsed.extraHeaders).toEqual({ 'X-Trace-Id': 'abc', 'X-Tenant': 'acme' });
+  });
+
+  it('supports --extra-header values containing = signs', () => {
+    const parsed = parseCallArguments(['server.tool', '--extra-header', 'Authorization=Bearer token=abc']);
+    expect(parsed.extraHeaders?.Authorization).toBe('Bearer token=abc');
+  });
+
+  it('throws when --extra-header is missing a value', () => {
+    expect(() => parseCallArguments(['server.tool', '--extra-header'])).toThrow(/--extra-header requires KEY=VALUE/);
+  });
+
+  it('throws when --extra-header value has no = sign', () => {
+    expect(() => parseCallArguments(['server.tool', '--extra-header', 'no-equals-here'])).toThrow(
+      /--extra-header requires KEY=VALUE/
+    );
+  });
 });

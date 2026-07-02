@@ -37,6 +37,7 @@ vi.mock('../src/oauth-persistence.js', async () => {
 import type { ServerDefinition } from '../src/config.js';
 import * as oauthModule from '../src/oauth.js';
 import { markOAuthFlowError, markPostAuthConnectError } from '../src/runtime/oauth.js';
+import { nodeHttp1Fetch } from '../src/runtime/node-http-fetch.js';
 import { createClientContext } from '../src/runtime/transport.js';
 import {
   clientInfo,
@@ -346,7 +347,12 @@ describe('createClientContext (HTTP)', () => {
     vi.spyOn(Client.prototype, 'connect').mockImplementationOnce(async (transport) => {
       expect(transport).toBeInstanceOf(StreamableHTTPClientTransport);
       const fetchOverride = (transport as { _fetch?: unknown })._fetch;
-      expect(fetchOverride).toBeUndefined();
+      // The extra-headers fetch wrapper is always applied to enable per-call
+      // extraHeaders injection. With httpFetch: 'default', the wrapper delegates
+      // to the global fetch rather than nodeHttp1Fetch — verify it is a function
+      // (the wrapper) but not the node-http1 implementation itself.
+      expect(fetchOverride).toEqual(expect.any(Function));
+      expect(fetchOverride).not.toBe(nodeHttp1Fetch);
     });
 
     await createClientContext(definition, logger, clientInfo, { maxOAuthAttempts: 0 });
